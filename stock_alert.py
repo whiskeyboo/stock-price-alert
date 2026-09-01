@@ -1,64 +1,106 @@
 #!/usr/bin/env python3
 """
 Stock Drop Alert Bot
-Checks if watched stocks dropped more than THRESHOLD% over the last LOOKBACK_HOURS
-trading hours (including pre/post market), and sends a Telegram message if they did.
+Checks each watched stock against its OWN drop threshold and lookback window,
+and sends a Telegram message if any breached their threshold.
+
+Per-ticker config lives in the TICKERS GitHub Actions Variable.
 """
 
 import os
+import math
 import requests
 from datetime import datetime
 
+import pandas as pd
 import yfinance as yf
 
 
 # ── Configuration ─────────────────────────────────────────────────────────────
 
-# Tickers are read from the TICKERS GitHub Actions Variable (set in GitHub UI).
-# Format: comma-separated, e.g. "AAPL,NVDA,TSLA,D05.SI"
-# Falls back to the default list below if the variable isn't set.
-_tickers_env = os.environ.get("TICKERS", "AAPL,NVDA,TSLA")
-TICKERS = [t.strip().upper() for t in _tickers_env.split(",") if t.strip()]
+# TICKERS is a comma-separated list. Each entry is:
+#     SYMBOL:THRESHOLD:LOOKBACK_HOURS
+# where THRESHOLD is the % drop that triggers an alert (negative)
+# and LOOKBACK_HOURS is how many CLOCK hours back to compare against.
+#
+# THRESHOLD and LOOKBACK_HOURS are optional — omit them to use the defaults below.
+#   "SMH"              → uses defaults (-3% over 6h)
+#   "CSPX.L:-3:24"     → -3% over 24 clock hours
+#   "NVDA:-5"          → -5% over the default 6h
+#
+# Example: "SMH:-3:6, CSPX.L:-3:24, NVDA:-5:6"
 
-THRESHOLD_PCT  = -3.0  # Alert if a stock drops more than this % (keep negative)
-LOOKBACK_HOURS = 6     # How many hourly bars to look back
+DEFAULT_THRESHOLD = -3.0
+DEFAULT_LOOKBACK  = 6
+
+_tickers_env = os.environ.get("TICKERS", "AAPL,NVDA,TSLA")
+
+
+def parse_tickers(raw: str) -> list[dict]:
+    """Parse the TICKERS string into a list of {symbol, threshold, lookback}."""
+    watchlist = []
+    for entry in raw.split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+
+        parts = [p.strip() for p in entry.split(":")]
+        symbol = parts[0].upper()
+
+        threshold = float(parts[1]) if len(parts) > 1 and parts[1] else DEFAULT_THRESHOLD
+        lookback  = int(parts[2])   if len(parts) > 2 and parts[2] else DEFAULT_LOOKBACK
+
+        watchlist.append({"symbol": symbol, "threshold": threshold, "lookback": lookback})
+    return watchlist
 
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-def get_price_change(ticker: str) -> tuple[float | None, float | None, float | None]:
+def get_price_change(symbol: str, lookback_hours: int):
     """
-    Fetch hourly bars for `ticker` and return:
-        (current_price, price_N_hours_ago, pct_change)
-    Returns (None, None, None) on failure.
+    Fetch hourly bars and compare the latest price to the price ~lookback_hours ago
+    (by timestamp, not bar count — so overnight/weekend gaps are handled correctly).
+
+    Returns (current_price, past_price, pct_change) or (None, None, None) on failure.
     """
     try:
-        # Fetch 5 days of hourly data including pre/post market bars.
-        # 5 days ensures we always have 6+ bars even early in the session.
+        # Fetch enough calendar days to cover the lookback, allowing for
+        # weekends and closed hours (roughly double the span, plus a buffer).
+        days_needed = max(5, math.ceil(lookback_hours / 24) * 2 + 2)
+
         df = yf.download(
-            ticker,
-            period="5d",
+            symbol,
+            period=f"{days_needed}d",
             interval="1h",
             progress=False,
             auto_adjust=True,
-            prepost=True,     # includes pre-market and after-hours bars
+            prepost=True,
         )
 
-        if df.empty or len(df) < LOOKBACK_HOURS:
-            print(f"  {ticker}: not enough data ({len(df)} bars), skipping.")
+        if df.empty or len(df) < 2:
+            print(f"  {symbol}: not enough data ({len(df)} bars), skipping.")
             return None, None, None
 
-        # .squeeze() handles newer yfinance versions that return a DataFrame
-        # instead of a Series for single-ticker downloads.
-        close   = df["Close"].squeeze()
-        current = float(close.iloc[-1])
-        past    = float(close.iloc[-LOOKBACK_HOURS])
-        pct     = (current - past) / past * 100
+        close = df["Close"].squeeze()
+
+        # Latest bar and its timestamp.
+        current    = float(close.iloc[-1])
+        latest_ts  = close.index[-1]
+        target_ts  = latest_ts - pd.Timedelta(hours=lookback_hours)
+
+        # Find the most recent bar at or before the target timestamp.
+        older_bars = close[close.index <= target_ts]
+        if older_bars.empty:
+            print(f"  {symbol}: not enough history for a {lookback_hours}h lookback, skipping.")
+            return None, None, None
+
+        past = float(older_bars.iloc[-1])
+        pct  = (current - past) / past * 100
 
         return current, past, pct
 
     except Exception as exc:
-        print(f"  {ticker}: error fetching data — {exc}")
+        print(f"  {symbol}: error fetching data — {exc}")
         return None, None, None
 
 
@@ -68,12 +110,12 @@ def send_telegram_alert(alerts: list[dict]) -> None:
     chat_id = os.environ["TELEGRAM_CHAT_ID"]
 
     rows = "\n".join(
-        f"  `{a['ticker']:<6}` {a['pct']:+.2f}%   ${a['past']:.2f} → ${a['now']:.2f}"
+        f"  `{a['symbol']:<7}` {a['pct']:+.2f}% / {a['lookback']}h   "
+        f"${a['past']:.2f} → ${a['now']:.2f}"
         for a in alerts
     )
     text = (
         f"🚨 *Stock Drop Alert*\n\n"
-        f"Dropped >{abs(THRESHOLD_PCT):.0f}% in last {LOOKBACK_HOURS}h:\n\n"
         f"{rows}\n\n"
         f"_{datetime.utcnow().strftime('%Y-%m-%d %H:%M')} UTC_"
     )
@@ -84,25 +126,29 @@ def send_telegram_alert(alerts: list[dict]) -> None:
         timeout=10,
     )
     response.raise_for_status()
-    print(f"Telegram alert sent for: {[a['ticker'] for a in alerts]}")
+    print(f"Telegram alert sent for: {[a['symbol'] for a in alerts]}")
 
 
 def main() -> None:
     print(f"\n=== Stock alert check @ {datetime.utcnow().strftime('%Y-%m-%d %H:%M')} UTC ===")
-    print(f"    Watching: {TICKERS}")
+    watchlist = parse_tickers(_tickers_env)
+    print(f"    Watching: {[w['symbol'] for w in watchlist]}")
     alerts = []
 
-    for ticker in TICKERS:
-        now, past, pct = get_price_change(ticker)
+    for w in watchlist:
+        now, past, pct = get_price_change(w["symbol"], w["lookback"])
 
         if pct is None:
             continue
 
-        print(f"  {ticker}: {pct:+.2f}% over last {LOOKBACK_HOURS}h  "
-              f"(${past:.2f} → ${now:.2f})")
+        print(f"  {w['symbol']}: {pct:+.2f}% over last {w['lookback']}h  "
+              f"(${past:.2f} → ${now:.2f})  [threshold {w['threshold']}%]")
 
-        if pct <= THRESHOLD_PCT:
-            alerts.append({"ticker": ticker, "now": now, "past": past, "pct": pct})
+        if pct <= w["threshold"]:
+            alerts.append({
+                "symbol": w["symbol"], "now": now, "past": past,
+                "pct": pct, "lookback": w["lookback"],
+            })
 
     if alerts:
         send_telegram_alert(alerts)
