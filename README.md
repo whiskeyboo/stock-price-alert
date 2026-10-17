@@ -14,7 +14,7 @@ Tickers live in the `TICKERS` GitHub Actions **variable** (not a secret), so you
 Format: `SYMBOL:THRESHOLD:LOOKBACK_HOURS`, comma-separated. The threshold and lookback are optional (defaults: -3%, 6h).
 
 ```
-e.g. SMH:-3:6, CSPX.L:-2.5:12
+SMH:-3:6, CSPX.L:-2.5:12
 ```
 
 London-listed tickers need the `.L` suffix.
