@@ -2,9 +2,9 @@ name: Stock Drop Alert
 
 on:
   schedule:
-    # Every 2 hours on weekdays, all day (covers pre-market, regular, and after-hours).
+    # Every 2 hours on weekdays at :23 past (off the top of the hour, when GitHub drops the most runs), all day
     # Times are UTC. Adjust if watching SGX stocks instead of US stocks.
-    - cron: "0 */2 * * 1-5"
+    - cron: "23 */2 * * 1-5"
 
   # Lets you trigger a run manually from the GitHub Actions tab (useful for testing).
   workflow_dispatch:
