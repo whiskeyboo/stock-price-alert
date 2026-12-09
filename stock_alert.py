@@ -86,6 +86,10 @@ def get_price_change(symbol: str, lookback_hours: int):
         # Latest bar and its timestamp.
         current    = float(close.iloc[-1])
         latest_ts  = close.index[-1]
+        age = pd.Timestamp.now(tz=latest_ts.tz) - latest_ts
+        if age > pd.Timedelta(hours=2):
+            print(f"  {symbol}: latest bar is {age} old (market closed), skipping.")
+            return None, None, None
         target_ts  = latest_ts - pd.Timedelta(hours=lookback_hours)
 
         # Find the most recent bar at or before the target timestamp.
